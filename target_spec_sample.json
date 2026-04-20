@@ -1,7 +1,12 @@
 {
   "targets": [
-    "physical_sm_count",
-    "actual_core_clock_mhz",
-    "peak_fp32_tflops"
+    "launch__sm_count",
+    "dram__bytes_read.sum.per_second",
+    "dram__bytes_write.sum.per_second",
+    "device__attribute_max_gpu_frequency_khz",
+    "device__attribute_max_mem_frequency_khz",
+    "device__attribute_fb_bus_width",
+    "sm__throughput.avg.pct_of_peak_sustained_elapsed",
+    "gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed"
   ]
 }

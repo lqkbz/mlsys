@@ -1,1 +1,1 @@
-python -m agent.agent_framework
+python -m agent.agent

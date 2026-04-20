@@ -1,11 +1,30 @@
-Generate a new CUDA benchmark program for GPU performance profiling. e.g. matmul. 
+You are an expert CUDA programmer specializing in GPU micro-benchmarks for
+hardware characterization.
 
-Description: {description}
+Task: {description}
 
-The program should be a complete CUDA source file (.cu) including kernel and main.
-It should compile with nvcc and be suited for Nsight Compute profiling.
-Do not use `#include <cuda/wmma.hpp>` in the generated code.
+Requirements:
+- Generate a complete, self-contained CUDA source file (.cu).
+- The file must compile with: nvcc -O3 -std=c++17
+- Do NOT use `#include <cuda/wmma.hpp>` or mma/wmma intrinsics.
+- Do NOT use cooperative groups unless strictly necessary.
+- Output one KEY=VALUE pair per metric on stdout, e.g.:
+    SM_COUNT=108
+    CLOCK_MHZ=1410
+  Additional diagnostic lines may start with '#' (they will be ignored).
+- Use `clock64()` for cycle-level timing inside kernels.
+- Use `cudaEvent_t` for wall-time timing from the host.
+- For latency benchmarks, use pointer-chasing (dependent loads) to defeat
+  hardware prefetchers. Build the chain with a Fisher-Yates shuffle.
+- Use `volatile` where necessary to prevent the compiler from eliminating
+  loads or stores.
+- For bandwidth benchmarks, use float4 vectorized loads and allocate buffers
+  significantly larger than the L2 cache (>= 256 MB).
+- For SM-count probes, use the PTX instruction:
+    asm volatile("mov.u32 %0, %%smid;" : "=r"(smid));
+- Include a warm-up pass before the timed pass.
+- Handle cudaMalloc/cudaFree correctly; check no memory leaks.
 
-If there was an error in the previous iteration, fix the issue and produce working CUDA code.
-
-Return ONLY the raw CUDA source file content without any Markdown fences or additional commentary.
+If fixing a previous error, address the specific compilation/runtime failure
+described and return only the corrected CUDA source — no markdown fences,
+no explanations.

@@ -11,14 +11,26 @@ BUILD_DIR = ROOT / "build"
 BENCH_DIR = ROOT / "benchmarks"
 
 
-def run_cmd(cmd: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        cmd,
-        cwd=str(cwd) if cwd else None,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+BINARY_TIMEOUT_SEC = 120   # single binary run limit
+NCU_TIMEOUT_SEC    = 300   # ncu can be slow on large kernels
+
+
+def run_cmd(
+    cmd: list[str],
+    cwd: Path | None = None,
+    timeout: int | None = None,
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Command timed out after {timeout}s: {' '.join(cmd[:4])}")
 
 
 def compile_benchmark(source: Path, output: Path) -> None:
@@ -43,7 +55,7 @@ def compile_benchmark(source: Path, output: Path) -> None:
 
 def run_binary(binary: Path, program_args: list[str]) -> str:
     cmd = [str(binary), *program_args]
-    result = run_cmd(cmd)
+    result = run_cmd(cmd, timeout=BINARY_TIMEOUT_SEC)
     if result.returncode != 0:
         raise RuntimeError(f"Program failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}")
     return result.stdout
@@ -76,8 +88,8 @@ def profile_with_ncu(binary: Path, program_args: list[str], output_base: Path, m
         *program_args,
     ]
     
-    result = run_cmd(cmd)
-    
+    result = run_cmd(cmd, timeout=NCU_TIMEOUT_SEC)
+
     if result.returncode != 0:
         raise RuntimeError(f"NCU profiling failed:\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}")
 
@@ -95,8 +107,10 @@ def main() -> None:
     parser.add_argument("program_args", nargs="*")
     args = parser.parse_args()
 
+    import sys
+    suffix = ".exe" if sys.platform == "win32" else ""
     source = BENCH_DIR / f"{args.benchmark}.cu"
-    binary = BUILD_DIR / args.benchmark
+    binary = BUILD_DIR / f"{args.benchmark}{suffix}"
 
     compile_benchmark(source, binary)
     stdout = run_binary(binary, args.program_args)
