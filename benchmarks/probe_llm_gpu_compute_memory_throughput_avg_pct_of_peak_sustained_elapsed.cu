@@ -12,11 +12,11 @@
     if (_e != cudaSuccess) {                                          \
         fprintf(stderr, "# CUDA error %s:%d: %s\n",                   \
                 __FILE__, __LINE__, cudaGetErrorString(_e));          \
-        exit(1);                                                      \
+        std::exit(1);                                                 \
     }                                                                 \
 } while (0)
 
-static __global__ void warmup_kernel(float *out) {
+static __global__ void warmup_kernel(volatile float *out) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     float x = (float)(idx + 1);
     #pragma unroll 64
@@ -26,8 +26,15 @@ static __global__ void warmup_kernel(float *out) {
     if (idx == 0) out[0] = x;
 }
 
+static __global__ void smid_probe_kernel(unsigned int *smids) {
+    unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int smid = 0;
+    asm volatile("mov.u32 %0, %%smid;" : "=r"(smid));
+    smids[tid] = smid;
+}
+
 static __global__ void compute_mem_throughput_kernel(const float4* __restrict__ in,
-                                                     float* __restrict__ out,
+                                                     volatile float* __restrict__ out,
                                                      size_t n_float4,
                                                      unsigned long long *cycles_out) {
     unsigned long long start = clock64();
@@ -89,7 +96,7 @@ static __global__ void compute_mem_throughput_kernel(const float4* __restrict__ 
     }
 }
 
-static __global__ void peak_compute_kernel(float *out,
+static __global__ void peak_compute_kernel(volatile float *out,
                                            unsigned long long *cycles_out,
                                            int iters) {
     unsigned long long start = clock64();
@@ -150,9 +157,12 @@ int main() {
 
     int sm_count = prop.multiProcessorCount;
     int max_threads_per_sm = prop.maxThreadsPerMultiProcessor;
+    int clock_khz = prop.clockRate;
 
     const int block = 256;
-    int grid = sm_count * (max_threads_per_sm / block);
+    int blocks_per_sm = max_threads_per_sm / block;
+    if (blocks_per_sm < 1) blocks_per_sm = 1;
+    int grid = sm_count * blocks_per_sm;
     if (grid < sm_count) grid = sm_count;
     if (grid > sm_count * 8) grid = sm_count * 8;
 
@@ -162,9 +172,12 @@ int main() {
     float4 *d_in = nullptr;
     float *d_out = nullptr;
     unsigned long long *d_cycles = nullptr;
-    CHECK_CUDA(cudaMalloc(&d_in, n_float4 * sizeof(float4)));
-    CHECK_CUDA(cudaMalloc(&d_out, 1024 * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&d_cycles, sizeof(unsigned long long)));
+    unsigned int *d_smids = nullptr;
+
+    CHECK_CUDA(cudaMalloc((void**)&d_in, n_float4 * sizeof(float4)));
+    CHECK_CUDA(cudaMalloc((void**)&d_out, 1024 * sizeof(float)));
+    CHECK_CUDA(cudaMalloc((void**)&d_cycles, sizeof(unsigned long long)));
+    CHECK_CUDA(cudaMalloc((void**)&d_smids, (size_t)grid * (size_t)block * sizeof(unsigned int)));
 
     std::vector<float4> h_in(n_float4);
     for (size_t i = 0; i < n_float4; ++i) {
@@ -178,6 +191,18 @@ int main() {
     warmup_kernel<<<grid, block>>>(d_out);
     CHECK_CUDA(cudaGetLastError());
     CHECK_CUDA(cudaDeviceSynchronize());
+
+    smid_probe_kernel<<<grid, block>>>(d_smids);
+    CHECK_CUDA(cudaGetLastError());
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<unsigned int> h_smids((size_t)grid * (size_t)block);
+    CHECK_CUDA(cudaMemcpy(h_smids.data(), d_smids, h_smids.size() * sizeof(unsigned int), cudaMemcpyDeviceToHost));
+    std::sort(h_smids.begin(), h_smids.end());
+    int unique_smids = 0;
+    for (size_t i = 0; i < h_smids.size(); ++i) {
+        if (i == 0 || h_smids[i] != h_smids[i - 1]) unique_smids++;
+    }
 
     cudaEvent_t e0, e1, e2, e3;
     CHECK_CUDA(cudaEventCreate(&e0));
@@ -198,6 +223,9 @@ int main() {
     float ms_mix = 0.0f;
     CHECK_CUDA(cudaEventElapsedTime(&ms_mix, e0, e1));
 
+    unsigned long long mix_cycles = 0;
+    CHECK_CUDA(cudaMemcpy(&mix_cycles, d_cycles, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+
     const int peak_iters = 32768;
 
     peak_compute_kernel<<<grid, block>>>(d_out, d_cycles, peak_iters);
@@ -213,6 +241,9 @@ int main() {
     float ms_peak = 0.0f;
     CHECK_CUDA(cudaEventElapsedTime(&ms_peak, e2, e3));
 
+    unsigned long long peak_cycles = 0;
+    CHECK_CUDA(cudaMemcpy(&peak_cycles, d_cycles, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+
     const double threads_total = (double)grid * (double)block;
     const double mix_fmas_per_element = 128.0 * 12.0;
     const double mix_flops = (double)n_float4 * mix_fmas_per_element * 2.0;
@@ -220,19 +251,33 @@ int main() {
     const double peak_fmas_per_iter_per_thread = 32.0;
     const double peak_flops = threads_total * (double)peak_iters * peak_fmas_per_iter_per_thread * 2.0;
 
-    double mix_throughput = mix_flops / (ms_mix * 1.0e6);
-    double peak_throughput = peak_flops / (ms_peak * 1.0e6);
+    double mix_gflops = (ms_mix > 0.0f) ? (mix_flops / (ms_mix * 1.0e6)) : 0.0;
+    double peak_gflops = (ms_peak > 0.0f) ? (peak_flops / (ms_peak * 1.0e6)) : 0.0;
 
     double pct = 0.0;
-    if (peak_throughput > 0.0) pct = 100.0 * mix_throughput / peak_throughput;
+    if (peak_gflops > 0.0) pct = 100.0 * mix_gflops / peak_gflops;
     if (pct < 0.0) pct = 0.0;
 
+    printf("SM_COUNT=%d\n", sm_count);
+    printf("SM_COUNT_PROBED=%d\n", unique_smids);
+    printf("CLOCK_MHZ=%d\n", clock_khz / 1000);
+    printf("GRID_DIM=%d\n", grid);
+    printf("BLOCK_DIM=%d\n", block);
+    printf("BYTES=%llu\n", (unsigned long long)bytes);
+    printf("N_FLOAT4=%llu\n", (unsigned long long)n_float4);
+    printf("MIX_MS=%.6f\n", ms_mix);
+    printf("PEAK_MS=%.6f\n", ms_peak);
+    printf("MIX_CYCLES=%llu\n", (unsigned long long)mix_cycles);
+    printf("PEAK_CYCLES=%llu\n", (unsigned long long)peak_cycles);
+    printf("MIX_GFLOPS=%.6f\n", mix_gflops);
+    printf("PEAK_GFLOPS=%.6f\n", peak_gflops);
     printf("TARGET_VALUE=%.6f\n", pct);
 
     CHECK_CUDA(cudaEventDestroy(e0));
     CHECK_CUDA(cudaEventDestroy(e1));
     CHECK_CUDA(cudaEventDestroy(e2));
     CHECK_CUDA(cudaEventDestroy(e3));
+    CHECK_CUDA(cudaFree(d_smids));
     CHECK_CUDA(cudaFree(d_in));
     CHECK_CUDA(cudaFree(d_out));
     CHECK_CUDA(cudaFree(d_cycles));
